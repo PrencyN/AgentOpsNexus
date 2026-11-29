@@ -1,0 +1,19 @@
+﻿steps:
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-agentops-api"
+    args:
+      - "build"
+      - "--tag"
+      - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:$SHORT_SHA"
+      - "--tag"
+      - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:latest"
+      - "."
+
+images:
+  - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:$SHORT_SHA"
+  - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:latest"
+
+timeout: "1200s"
+
+options:
+  logging: CLOUD_LOGGING_ONLY
