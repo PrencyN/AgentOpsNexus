@@ -22,16 +22,7 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 
 WORKDIR /app
 
-RUN addgroup \
-      --system \
-      agentops \
-    && adduser \
-      --system \
-      --ingroup agentops \
-      agentops
-
 COPY --from=build \
-    --chown=agentops:agentops \
     /app/publish \
     .
 
@@ -41,6 +32,6 @@ ENV DOTNET_EnableDiagnostics=0
 
 EXPOSE 8080
 
-USER agentops
+USER $APP_UID
 
 ENTRYPOINT ["dotnet", "AgentOpsNexus.AgentApi.dll"]
