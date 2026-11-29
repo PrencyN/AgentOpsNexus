@@ -1,0 +1,45 @@
+﻿FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+
+WORKDIR /src
+
+COPY services/AgentOpsNexus.AgentApi/AgentOpsNexus.AgentApi.csproj \
+    services/AgentOpsNexus.AgentApi/
+
+COPY services/AgentOpsNexus.AgentApi.SqlServerMigrations/AgentOpsNexus.AgentApi.SqlServerMigrations.csproj \
+    services/AgentOpsNexus.AgentApi.SqlServerMigrations/
+
+COPY services/AgentOpsNexus.DatabaseMigrator/AgentOpsNexus.DatabaseMigrator.csproj \
+    services/AgentOpsNexus.DatabaseMigrator/
+
+RUN dotnet restore \
+    services/AgentOpsNexus.DatabaseMigrator/AgentOpsNexus.DatabaseMigrator.csproj
+
+COPY services/AgentOpsNexus.AgentApi/ \
+    services/AgentOpsNexus.AgentApi/
+
+COPY services/AgentOpsNexus.AgentApi.SqlServerMigrations/ \
+    services/AgentOpsNexus.AgentApi.SqlServerMigrations/
+
+COPY services/AgentOpsNexus.DatabaseMigrator/ \
+    services/AgentOpsNexus.DatabaseMigrator/
+
+RUN dotnet publish \
+    services/AgentOpsNexus.DatabaseMigrator/AgentOpsNexus.DatabaseMigrator.csproj \
+    --configuration Release \
+    --no-restore \
+    --output /app/publish \
+    /p:UseAppHost=false
+
+FROM mcr.microsoft.com/dotnet/runtime:10.0 AS runtime
+
+WORKDIR /app
+
+COPY --from=build \
+    /app/publish \
+    .
+
+ENV DOTNET_EnableDiagnostics=0
+
+USER $APP_UID
+
+ENTRYPOINT ["dotnet", "AgentOpsNexus.DatabaseMigrator.dll"]

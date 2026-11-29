@@ -2,6 +2,7 @@
   <Folder Name="/services/">
     <Project Path="services/AgentOpsNexus.AgentApi.SqlServerMigrations/AgentOpsNexus.AgentApi.SqlServerMigrations.csproj" />
     <Project Path="services/AgentOpsNexus.AgentApi/AgentOpsNexus.AgentApi.csproj" />
+    <Project Path="services/AgentOpsNexus.DatabaseMigrator/AgentOpsNexus.DatabaseMigrator.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/AgentOpsNexus.AgentApi.IntegrationTests/AgentOpsNexus.AgentApi.IntegrationTests.csproj" />

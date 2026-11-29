@@ -3,15 +3,25 @@
     id: "build-agentops-api"
     args:
       - "build"
+      - "--file"
+      - "Dockerfile"
       - "--tag"
       - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:$SHORT_SHA"
+      - "."
+
+  - name: "gcr.io/cloud-builders/docker"
+    id: "build-database-migrator"
+    args:
+      - "build"
+      - "--file"
+      - "Dockerfile.migrator"
       - "--tag"
-      - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:latest"
+      - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-database-migrator:$SHORT_SHA"
       - "."
 
 images:
   - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:$SHORT_SHA"
-  - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-nexus-api:latest"
+  - "us-east1-docker.pkg.dev/$PROJECT_ID/agentops-api/agentops-database-migrator:$SHORT_SHA"
 
 timeout: "1200s"
 
