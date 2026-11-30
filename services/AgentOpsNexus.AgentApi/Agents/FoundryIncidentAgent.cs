@@ -7,33 +7,30 @@ using AgentOpsNexus.AgentApi.Observability;
 using AgentOpsNexus.AgentApi.Prompts;
 using AgentOpsNexus.AgentApi.Tools;
 using Azure.AI.Projects;
+using Azure.Core;
 using Azure.Identity;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 
 namespace AgentOpsNexus.AgentApi.Agents;
 
-public sealed class FoundryIncidentAgent
-    : IIncidentAgent
+public sealed class FoundryIncidentAgent : IIncidentAgent
 {
-    private const string ProviderName =
-        "MicrosoftFoundry";
+    private const string ProviderName = "MicrosoftFoundry";
 
     private readonly AIAgent _agent;
-
     private readonly AgentOptions _options;
-
     private readonly AgentOpsMetrics _metrics;
-
-    private readonly ILogger<FoundryIncidentAgent>
-        _logger;
+    private readonly ILogger<FoundryIncidentAgent> _logger;
 
     public FoundryIncidentAgent(
         IOptions<AgentOptions> options,
         DeploymentTools deploymentTools,
         AgentOpsMetrics metrics,
-        ILogger<FoundryIncidentAgent> logger)
+        ILogger<FoundryIncidentAgent> logger,
+        IHostEnvironment hostEnvironment)
     {
         _options = options.Value;
         _metrics = metrics;
@@ -45,180 +42,112 @@ public sealed class FoundryIncidentAgent
                 out var projectEndpoint))
         {
             throw new InvalidOperationException(
-                "Agent:ProjectEndpoint is not a valid " +
-                "absolute URI.");
+                "Agent:ProjectEndpoint is not a valid absolute URI.");
         }
 
-        if (string.IsNullOrWhiteSpace(
-                _options.ModelDeployment))
+        if (string.IsNullOrWhiteSpace(_options.ModelDeployment))
         {
             throw new InvalidOperationException(
-                "Agent:ModelDeployment is required " +
-                "for the Foundry provider.");
+                "Agent:ModelDeployment is required for the Foundry provider.");
         }
 
-        if (string.IsNullOrWhiteSpace(
-                _options.TenantId))
-        {
-            throw new InvalidOperationException(
-                "Agent:TenantId is required for " +
-                "browser authentication.");
-        }
+        TokenCredential credential = CreateCredential(hostEnvironment);
 
-        /*
-         * Interactive browser authentication is used
-         * for local development.
-         *
-         * TenantId is explicitly configured so the
-         * authentication flow targets the Azure tenant
-         * that contains the Foundry project.
-         */
-        var credential =
-            new InteractiveBrowserCredential(
-                new InteractiveBrowserCredentialOptions
-                {
-                    TenantId =
-                        _options.TenantId,
+        var projectClient = new AIProjectClient(
+            projectEndpoint,
+            credential);
 
-                    RedirectUri =
-                        new Uri(
-                            "http://localhost")
-                });
-
-        var projectClient =
-            new AIProjectClient(
-                projectEndpoint,
-                credential);
-
-        /*
-         * Convert the read-only deployment lookup method
-         * into an Agent Framework function tool.
-         */
-        var getRecentDeploymentsTool =
-            AIFunctionFactory.Create(
-                deploymentTools
-                    .GetRecentDeploymentsAsync,
-                name:
-                    "GetRecentDeployments");
+        var getRecentDeploymentsTool = AIFunctionFactory.Create(
+            deploymentTools.GetRecentDeploymentsAsync,
+            name: "GetRecentDeployments");
 
         _agent = projectClient.AsAIAgent(
-            model:
-                _options.ModelDeployment,
-            name:
-                "AgentOpsNexusIncidentAgent",
-            instructions:
-                IncidentAgentInstructions.Value,
-            tools:
-            [
-                getRecentDeploymentsTool
-            ]);
+            model: _options.ModelDeployment,
+            name: "AgentOpsNexusIncidentAgent",
+            instructions: IncidentAgentInstructions.Value,
+            tools: [getRecentDeploymentsTool]);
     }
 
-    public async IAsyncEnumerable<
-        AgentStreamEvent>
-        InvestigateAsync(
-            AgentRequestRecord request,
-            [EnumeratorCancellation]
-            CancellationToken cancellationToken)
+    private TokenCredential CreateCredential(IHostEnvironment hostEnvironment)
     {
-        /*
-         * Start a custom activity without recording the
-         * incident prompt or model response.
-         */
-        using var activity =
-            AgentOpsActivitySource
-                .StartAgentInvestigation(
-                    requestId:
-                        request.Id,
-                    provider:
-                        ProviderName,
-                    environment:
-                        request.Environment,
-                    severity:
-                        request.Severity,
-                    attemptNumber:
-                        request.AttemptNumber);
+        if (!hostEnvironment.IsDevelopment())
+        {
+            // Cloud Run supplies the outbound Entra credential at runtime.
+            // Never fall back to an interactive sign-in outside Development.
+            return new EnvironmentCredential();
+        }
 
-        activity?.SetTag(
-            "gen_ai.request.model",
-            _options.ModelDeployment);
+        if (string.IsNullOrWhiteSpace(_options.TenantId))
+        {
+            throw new InvalidOperationException(
+                "Agent:TenantId is required for browser authentication.");
+        }
 
-        activity?.SetTag(
-            "agentops.simulated_failure",
-            request.SimulateFailure);
+        return new InteractiveBrowserCredential(
+            new InteractiveBrowserCredentialOptions
+            {
+                TenantId = _options.TenantId,
+                RedirectUri = new Uri(
+                    Uri.UriSchemeHttp + Uri.SchemeDelimiter + "localhost")
+            });
+    }
 
-        var stopwatch =
-            Stopwatch.StartNew();
+    public async IAsyncEnumerable<AgentStreamEvent> InvestigateAsync(
+        AgentRequestRecord request,
+        [EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        // Record investigation metadata, not the prompt or model response.
+        using var activity = AgentOpsActivitySource.StartAgentInvestigation(
+            requestId: request.Id,
+            provider: ProviderName,
+            environment: request.Environment,
+            severity: request.Severity,
+            attemptNumber: request.AttemptNumber);
 
-        /*
-         * Preserve the Milestone 1 failure-injection
-         * capability while recording its telemetry.
-         */
+        activity?.SetTag("gen_ai.request.model", _options.ModelDeployment);
+        activity?.SetTag("agentops.simulated_failure", request.SimulateFailure);
+
+        var stopwatch = Stopwatch.StartNew();
+
         if (request.SimulateFailure)
         {
             stopwatch.Stop();
 
-            var exception =
-                new HttpRequestException(
-                    "The simulated downstream AI " +
-                    "service is unavailable.");
+            var exception = new HttpRequestException(
+                "The simulated downstream AI service is unavailable.");
 
-            AgentOpsActivitySource.MarkFailed(
-                activity,
-                exception);
+            AgentOpsActivitySource.MarkFailed(activity, exception);
 
             _metrics.RecordInvestigation(
-                provider:
-                    ProviderName,
-                status:
-                    "failed",
-                durationMilliseconds:
-                    stopwatch.Elapsed.TotalMilliseconds);
+                provider: ProviderName,
+                status: "failed",
+                durationMilliseconds: stopwatch.Elapsed.TotalMilliseconds);
 
             throw exception;
         }
 
         yield return CreateEvent(
             "agent.started",
-            "Grounded GenAI investigation started " +
-            "using Microsoft Foundry.");
+            "Grounded GenAI investigation started using Microsoft Foundry.");
 
         yield return CreateEvent(
             "agent.progress",
-            "The agent may call the read-only " +
-            "deployment evidence tool.");
+            "The agent may call the read-only deployment evidence tool.");
 
-        /*
-         * Combine browser cancellation and the configured
-         * server-side timeout.
-         */
         using var timeoutSource =
-            CancellationTokenSource
-                .CreateLinkedTokenSource(
-                    cancellationToken);
+            CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
 
         timeoutSource.CancelAfter(
-            TimeSpan.FromSeconds(
-                _options.TimeoutSeconds));
+            TimeSpan.FromSeconds(_options.TimeoutSeconds));
 
-        var prompt =
-            BuildPrompt(request);
+        var prompt = BuildPrompt(request);
+        var receivedContent = false;
 
-        var receivedContent =
-            false;
-
-        /*
-         * The asynchronous enumerator is consumed manually.
-         *
-         * C# does not allow yield return inside a try block
-         * that contains catch clauses.
-         */
-        await using var enumerator =
-            _agent
-                .RunStreamingAsync(prompt)
-                .WithCancellation(
-                    timeoutSource.Token)
-                .GetAsyncEnumerator();
+        // Advance the enumerator inside try/catch and yield outside it.
+        await using var enumerator = _agent
+            .RunStreamingAsync(prompt)
+            .WithCancellation(timeoutSource.Token)
+            .GetAsyncEnumerator();
 
         while (true)
         {
@@ -226,104 +155,70 @@ public sealed class FoundryIncidentAgent
 
             try
             {
-                hasNext =
-                    await enumerator
-                        .MoveNextAsync();
+                hasNext = await enumerator.MoveNextAsync();
             }
             catch (OperationCanceledException)
-                when (
-                    cancellationToken
-                        .IsCancellationRequested)
+                when (cancellationToken.IsCancellationRequested)
             {
                 stopwatch.Stop();
 
-                activity?.SetTag(
-                    "agentops.cancellation.reason",
-                    "client");
-
+                activity?.SetTag("agentops.cancellation.reason", "client");
                 activity?.SetStatus(
                     ActivityStatusCode.Error,
                     "Client cancelled the investigation.");
 
                 _metrics.RecordInvestigation(
-                    provider:
-                        ProviderName,
-                    status:
-                        "cancelled",
-                    durationMilliseconds:
-                        stopwatch.Elapsed
-                            .TotalMilliseconds);
+                    provider: ProviderName,
+                    status: "cancelled",
+                    durationMilliseconds: stopwatch.Elapsed.TotalMilliseconds);
 
                 _logger.LogInformation(
-                    "Foundry investigation " +
-                    "{RequestId} was cancelled by the " +
-                    "client after " +
-                    "{ElapsedMilliseconds} ms.",
+                    "Foundry investigation {RequestId} was cancelled by the " +
+                    "client after {ElapsedMilliseconds} ms.",
                     request.Id,
                     stopwatch.ElapsedMilliseconds);
 
                 throw;
             }
             catch (OperationCanceledException exception)
-                when (
-                    timeoutSource
-                        .IsCancellationRequested)
+                when (timeoutSource.IsCancellationRequested)
             {
                 stopwatch.Stop();
 
-                activity?.SetTag(
-                    "agentops.cancellation.reason",
-                    "timeout");
-
-                AgentOpsActivitySource.MarkFailed(
-                    activity,
-                    exception);
+                activity?.SetTag("agentops.cancellation.reason", "timeout");
+                AgentOpsActivitySource.MarkFailed(activity, exception);
 
                 _metrics.RecordInvestigation(
-                    provider:
-                        ProviderName,
-                    status:
-                        "timeout",
-                    durationMilliseconds:
-                        stopwatch.Elapsed
-                            .TotalMilliseconds);
+                    provider: ProviderName,
+                    status: "timeout",
+                    durationMilliseconds: stopwatch.Elapsed.TotalMilliseconds);
 
                 _logger.LogWarning(
-                    "Foundry investigation " +
-                    "{RequestId} timed out after " +
+                    "Foundry investigation {RequestId} timed out after " +
                     "{TimeoutSeconds} seconds.",
                     request.Id,
                     _options.TimeoutSeconds);
 
                 throw new TimeoutException(
-                    "The grounded GenAI investigation " +
-                    "exceeded the configured " +
-                    $"{_options.TimeoutSeconds}-second " +
-                    "time limit.",
+                    "The grounded GenAI investigation exceeded the configured " +
+                    $"{_options.TimeoutSeconds}-second time limit.",
                     exception);
             }
             catch (Exception exception)
             {
                 stopwatch.Stop();
 
-                AgentOpsActivitySource.MarkFailed(
-                    activity,
-                    exception);
+                AgentOpsActivitySource.MarkFailed(activity, exception);
 
                 _metrics.RecordInvestigation(
-                    provider:
-                        ProviderName,
-                    status:
-                        "failed",
-                    durationMilliseconds:
-                        stopwatch.Elapsed
-                            .TotalMilliseconds);
+                    provider: ProviderName,
+                    status: "failed",
+                    durationMilliseconds: stopwatch.Elapsed.TotalMilliseconds);
 
                 _logger.LogError(
                     exception,
-                    "Foundry investigation " +
-                    "{RequestId} failed using deployment " +
-                    "{ModelDeployment}.",
+                    "Foundry investigation {RequestId} failed using " +
+                    "deployment {ModelDeployment}.",
                     request.Id,
                     _options.ModelDeployment);
 
@@ -335,52 +230,34 @@ public sealed class FoundryIncidentAgent
                 break;
             }
 
-            var update =
-                enumerator.Current;
+            var content = enumerator.Current.ToString();
 
-            var content =
-                update.ToString();
-
-            /*
-             * Some provider updates contain metadata only.
-             */
-            if (string.IsNullOrWhiteSpace(
-                    content))
+            // Some provider updates contain metadata only.
+            if (string.IsNullOrWhiteSpace(content))
             {
                 continue;
             }
 
             receivedContent = true;
-
-            yield return CreateEvent(
-                "agent.message.delta",
-                content);
+            yield return CreateEvent("agent.message.delta", content);
         }
 
         if (!receivedContent)
         {
             stopwatch.Stop();
 
-            var exception =
-                new InvalidOperationException(
-                    "Microsoft Foundry returned no " +
-                    "response content.");
+            var exception = new InvalidOperationException(
+                "Microsoft Foundry returned no response content.");
 
-            AgentOpsActivitySource.MarkFailed(
-                activity,
-                exception);
+            AgentOpsActivitySource.MarkFailed(activity, exception);
 
             _metrics.RecordInvestigation(
-                provider:
-                    ProviderName,
-                status:
-                    "empty",
-                durationMilliseconds:
-                    stopwatch.Elapsed.TotalMilliseconds);
+                provider: ProviderName,
+                status: "empty",
+                durationMilliseconds: stopwatch.Elapsed.TotalMilliseconds);
 
             _logger.LogWarning(
-                "Foundry investigation {RequestId} " +
-                "returned no content.",
+                "Foundry investigation {RequestId} returned no content.",
                 request.Id);
 
             throw exception;
@@ -388,30 +265,21 @@ public sealed class FoundryIncidentAgent
 
         stopwatch.Stop();
 
-        activity?.SetTag(
-            "agentops.response.received",
-            true);
-
+        activity?.SetTag("agentops.response.received", true);
         activity?.SetTag(
             "agentops.duration_ms",
             stopwatch.Elapsed.TotalMilliseconds);
 
-        AgentOpsActivitySource.MarkSucceeded(
-            activity);
+        AgentOpsActivitySource.MarkSucceeded(activity);
 
         _metrics.RecordInvestigation(
-            provider:
-                ProviderName,
-            status:
-                "completed",
-            durationMilliseconds:
-                stopwatch.Elapsed.TotalMilliseconds);
+            provider: ProviderName,
+            status: "completed",
+            durationMilliseconds: stopwatch.Elapsed.TotalMilliseconds);
 
         _logger.LogInformation(
-            "Grounded Foundry investigation " +
-            "{RequestId} completed using deployment " +
-            "{ModelDeployment} in " +
-            "{ElapsedMilliseconds} ms.",
+            "Grounded Foundry investigation {RequestId} completed using " +
+            "deployment {ModelDeployment} in {ElapsedMilliseconds} ms.",
             request.Id,
             _options.ModelDeployment,
             stopwatch.ElapsedMilliseconds);
@@ -419,12 +287,10 @@ public sealed class FoundryIncidentAgent
         yield return CreateEvent(
             "agent.completed",
             "Grounded GenAI investigation completed " +
-            $"in {stopwatch.Elapsed.TotalSeconds:F1} " +
-            "seconds.");
+            $"in {stopwatch.Elapsed.TotalSeconds:F1} seconds.");
     }
 
-    private static string BuildPrompt(
-        AgentRequestRecord request)
+    private static string BuildPrompt(AgentRequestRecord request)
     {
         return $$"""
             Analyze the following operational incident request.
@@ -482,13 +348,8 @@ public sealed class FoundryIncidentAgent
             """;
     }
 
-    private static AgentStreamEvent CreateEvent(
-        string type,
-        string message)
+    private static AgentStreamEvent CreateEvent(string type, string message)
     {
-        return new AgentStreamEvent(
-            type,
-            message,
-            DateTimeOffset.UtcNow);
+        return new AgentStreamEvent(type, message, DateTimeOffset.UtcNow);
     }
 }
